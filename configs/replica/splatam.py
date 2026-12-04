@@ -80,6 +80,7 @@ config = dict(
         ),
     ),
     mapping=dict(
+        pixel_sample_ratio=1.0, # Fraction of image pixels used per mapping
         num_iters=mapping_iters,
         add_new_gaussians=True,
         sil_thres=0.5, # For Addition of new Gaussians
