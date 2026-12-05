@@ -1,4 +1,4 @@
-"""
+d"""
 # Copyright (C) 2023, Inria
 # GRAPHDECO research group, https://team.inria.fr/graphdeco
 # All rights reserved.
@@ -72,6 +72,26 @@ def calc_ssim(img1, img2, window_size=11, size_average=True):
     window = window.type_as(img1)
 
     return _ssim(img1, img2, window, window_size, channel, size_average)
+
+def calc_masked_ssim(img1, img2, mask, window_size=11, min_weight=0.02):
+    channel = img1.size(-3)
+    window = create_window(window_size, channel).to(img1)
+    pad = window_size // 2
+    conv = lambda t: func.conv2d(t, window, padding=pad, groups=channel)
+
+    m = mask.to(img1.dtype).expand_as(img1)
+    weight = conv(m)
+    denom = weight.clamp(min=1e-6)
+    x, y = img1 * m, img2 * m
+    mu1, mu2 = conv(x) / denom, conv(y) / denom
+    sigma1_sq = conv(x * x) / denom - mu1 ** 2
+    sigma2_sq = conv(y * y) / denom - mu2 ** 2
+    sigma12 = conv(x * y) / denom - mu1 * mu2
+
+    c1, c2 = 0.01 ** 2, 0.03 ** 2
+    ssim_map = ((2 * mu1 * mu2 + c1) * (2 * sigma12 + c2)) / ((mu1 ** 2 + mu2 ** 2 + c1) * (sigma1_sq + sigma2_sq + c2))
+    valid = m.bool() & (weight > min_weight)
+    return torch.where(valid, ssim_map, 0.0).sum() / valid.sum().clamp(min=1)
 
 
 def _ssim(img1, img2, window, window_size, channel, size_average=True):
