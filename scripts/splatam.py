@@ -32,7 +32,7 @@ from utils.slam_helpers import (
     transformed_params2rendervar, transformed_params2depthplussilhouette,
     transform_to_frame, l1_loss_v1, matrix_to_quaternion
 )
-from utils.slam_external import calc_ssim, build_rotation, prune_gaussians, densify
+from utils.slam_external import calc_ssim, calc_masked_ssim, build_rotation, prune_gaussians, densify
 
 from diff_gaussian_rasterization import GaussianRasterizer as Renderer
 
@@ -314,7 +314,8 @@ def get_loss(params, curr_data, variables, iter_time_idx, loss_weights, use_sil_
                 losses['im'] = 0.8 * l1_loss_v1(im, curr_data['im']) + 0.2 * (1.0 - calc_ssim(im, curr_data['im']))
             else:
                 color_mask = pixel_mask.expand_as(im)
-                losses['im'] = 0.8 * torch.where(color_mask, curr_data['im'] - im, 0.0).abs().sum() / color_mask.sum()
+                l1 = torch.where(color_mask, curr_data['im'] - im, 0.0).abs().sum() / color_mask.sum()
+                losses['im'] = 0.8 * l1 + 0.2 * (1.0 - calc_masked_ssim(im, curr_data['im'], pixel_mask))
 
         # Visualize the Diff Images
         if tracking and visualize_tracking_loss:
