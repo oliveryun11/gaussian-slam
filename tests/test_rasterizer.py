@@ -82,3 +82,40 @@ class SampledRasterizerTest(unittest.TestCase):
             with self.subTest(mask=name):
                 with self.assertRaisesRegex(RuntimeError, "pixel_mask must"):
                     self.renderer(**self.inputs, pixel_mask=mask)
+
+    def check_pixel_forward(self, inputs, coverage):
+        sparse = self.random(self.width, self.height).T < coverage
+        sparse[:16, :16] = False                       # leave a whole tile unsampled
+        ids = sparse.flatten().nonzero().squeeze(1).int()
+        tile_color, _, tile_depth = self.renderer(**inputs, pixel_mask=sparse)
+        pix_color, _, pix_depth = self.renderer(**inputs, pixel_ids=ids)
+        torch.testing.assert_close(pix_color, tile_color, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(pix_depth, tile_depth, atol=1e-5, rtol=1e-5)
+        # Gradients through the tile backward must not depend on which forward ran.
+        upstream = 2 * self.random(*tile_color.shape) - 1
+        tensors = tuple(inputs.values())
+        expected = torch.autograd.grad(tile_color, tensors, upstream)
+        actual = torch.autograd.grad(pix_color, tensors, upstream)
+        for key, gradient, reference in zip(inputs, actual, expected):
+            with self.subTest(gradient=key):
+                torch.testing.assert_close(gradient, reference, atol=3e-4, rtol=1e-4)
+
+    def test_pixel_forward_matches_tile_forward(self):
+        self.check_pixel_forward(self.inputs, coverage=0.3)
+
+    def test_pixel_forward_dense_scene(self):
+        # Many fairly opaque Gaussians: tile lists longer than 32, early termination, depth crossing.
+        n = 512
+        means = self.random(n, 3) * 0.7 - 0.35
+        means[:, 2] += 2
+        inputs = {
+            "means3D": means,
+            "means2D": torch.zeros_like(means),
+            "colors_precomp": self.random(n, 3),
+            "scales": 0.06 + 0.12 * self.random(n, 3),
+            "rotations": torch.nn.functional.normalize(self.random(n, 4), dim=1),
+            "opacities": 0.6 + 0.35 * self.random(n, 1),
+        }
+        for tensor in inputs.values():
+            tensor.requires_grad_()
+        self.check_pixel_forward(inputs, coverage=0.3)

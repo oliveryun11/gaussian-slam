@@ -418,15 +418,91 @@ renderPixelsCUDA(
         const int lane = threadIdx.x % 32;
         if (warp >= N)
                 return;
-        const int pix_id = pixel_ids[warp];
+        const unsigned FULL = 0xffffffffu;
 
+        const int pix_id = pixel_ids[warp];
+        const int px = pix_id % W, py = pix_id / W;
+        const float2 pixf = { (float)px, (float)py };
+        const int horizontal_blocks = (W + BLOCK_X - 1) / BLOCK_X;
+        const uint2 range = ranges[(py / BLOCK_Y) * horizontal_blocks + px / BLOCK_X];
+        const int count = range.y - range.x;
+
+        float T = 1.0f;
+        float C[CHANNELS] = { 0 };
+        float D = 15.0f;
+        uint32_t last_contributor = 0;
+        bool done = false;
+
+        for (int base = 0; base < count && !done; base += 32)
+        {
+                const int pos = base + lane;
+                const bool valid = pos < count;
+                int gid = 0;
+                float alpha = 0.0f;
+                bool blend = false;
+                if (valid)
+                {
+                        gid = point_list[range.x + pos];
+                        const float2 xy = points_xy_image[gid];
+                        const float2 d = { xy.x - pixf.x, xy.y - pixf.y };
+                        const float4 con_o = conic_opacity[gid];
+                        const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
+                        if (power <= 0.0f)
+                        {
+                                alpha = min(0.99f, con_o.w * exp(power));
+                                blend = alpha >= 1.0f / 255.0f;
+                        }
+                }
+                const float keep = blend ? 1.0f - alpha : 1.0f;
+
+                float incl = keep;
+                for (int off = 1; off < 32; off <<= 1)
+                {
+                        const float up = __shfl_up_sync(FULL, incl, off);
+                        if (lane >= off)
+                                incl *= up;
+                }
+                float excl = __shfl_up_sync(FULL, incl, 1);
+                if (lane == 0)
+                        excl = 1.0f;
+                const float T_before = T * excl;
+                const float test_T = T_before * (1.0f - alpha);
+
+                const unsigned stop = __ballot_sync(FULL, blend && test_T < 0.0001f);
+                const int first_stop = stop ? __ffs(stop) - 1 : 32;
+                const bool use = blend && lane < first_stop;
+
+                if (use)
+                        for (int ch = 0; ch < CHANNELS; ch++)
+                                C[ch] += features[gid * CHANNELS + ch] * alpha * T_before;
+
+                const unsigned cross = __ballot_sync(FULL, use && T_before > 0.5f && test_T < 0.5f);
+                if (cross)
+                        D = __shfl_sync(FULL, valid ? depth[gid] : 0.0f, __ffs(cross) - 1);
+
+                const unsigned used = __ballot_sync(FULL, use);
+                if (used)
+                        last_contributor = base + (31 - __clz(used)) + 1;
+
+                if (stop)
+                {
+                        T = __shfl_sync(FULL, T_before, first_stop);
+                        done = true;
+                }
+                else
+                        T = __shfl_sync(FULL, T * incl, 31);
+        }
+
+        for (int ch = 0; ch < CHANNELS; ch++)
+                for (int off = 16; off > 0; off >>= 1)
+                        C[ch] += __shfl_xor_sync(FULL, C[ch], off);
         if (lane == 0)
         {
-                final_T[pix_id] = 1.0f;
-                n_contrib[pix_id] = 0;
+                final_T[pix_id] = T;
+                n_contrib[pix_id] = last_contributor;
                 for (int ch = 0; ch < CHANNELS; ch++)
-                        out_color[ch * H * W + pix_id] = bg_color[ch];
-                out_depth[pix_id] = 15.0f;
+                        out_color[ch * H * W + pix_id] = C[ch] + T * bg_color[ch];
+                out_depth[pix_id] = D;
         }
 }
 
