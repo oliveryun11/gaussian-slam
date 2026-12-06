@@ -216,6 +216,8 @@ int CudaRasterizer::Rasterizer::forward(
 	const float tan_fovx, float tan_fovy,
 	const bool prefiltered,
 	const bool* pixel_mask,
+	const int* pixel_ids,
+	const int num_pixels,
 	float* out_color,
 	float* out_depth,
 	int* radii)
@@ -321,21 +323,40 @@ int CudaRasterizer::Rasterizer::forward(
 
 	// Let each tile blend its range of Gaussians independently in parallel
 	const float* feature_ptr = colors_precomp != nullptr ? colors_precomp : geomState.rgb;
-	FORWARD::render(
-		tile_grid, block,
-		imgState.ranges,
-		binningState.point_list,
-		width, height,
-		pixel_mask,
-		geomState.means2D,
-		feature_ptr,
-		geomState.conic_opacity,
-		imgState.accum_alpha,
-		imgState.n_contrib,
-		background,
-		out_color,
-		geomState.depths,
-		out_depth);
+	if (pixel_ids != nullptr) {
+		cudaMemset(imgState.n_contrib, 0, width * height * sizeof(uint32_t));
+		FORWARD::render_pixels(
+			num_pixels, pixel_ids,
+			imgState.ranges,
+			binningState.point_list,
+			width, height,
+			geomState.means2D,
+			feature_ptr,
+			geomState.conic_opacity,
+			imgState.accum_alpha,
+			imgState.n_contrib,
+			background,
+			out_color,
+			geomState.depths,
+			out_depth
+		);
+	} else {
+		FORWARD::render(
+			tile_grid, block,
+			imgState.ranges,
+			binningState.point_list,
+			width, height,
+			pixel_mask,
+			geomState.means2D,
+			feature_ptr,
+			geomState.conic_opacity,
+			imgState.accum_alpha,
+			imgState.n_contrib,
+			background,
+			out_color,
+			geomState.depths,
+			out_depth);
+	}
 
 	return num_rendered;
 }

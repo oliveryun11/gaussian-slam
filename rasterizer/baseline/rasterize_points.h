@@ -35,7 +35,8 @@ RasterizeGaussiansCUDA(
 	const int degree,
 	const torch::Tensor& campos,
 	const bool prefiltered,
-	const c10::optional<torch::Tensor>& pixel_mask);
+	const c10::optional<torch::Tensor>& pixel_mask,
+	const c10::optional<torch::Tensor>& pixel_ids);
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
  RasterizeGaussiansBackwardCUDA(

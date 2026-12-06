@@ -49,6 +49,8 @@ namespace CudaRasterizer
 			const float tan_fovx, float tan_fovy,
 			const bool prefiltered,
 			const bool* pixel_mask,
+			const int* pixel_ids,
+			int num_pixels,
 			float* out_color,
 			float* out_depth,
 			int* radii = nullptr);

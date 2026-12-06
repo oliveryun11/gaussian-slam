@@ -13,6 +13,7 @@
 #include "auxiliary.h"
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
+#define PIXEL_WARPS_PER_BLOCK 8
 namespace cg = cooperative_groups;
 
 // Forward method for converting the input spherical harmonics
@@ -396,6 +397,39 @@ renderCUDA(
 	}
 }
 
+template <uint32_t CHANNELS>
+__global__ void __launch_bounds__(PIXEL_WARPS_PER_BLOCK * 32)
+renderPixelsCUDA(
+        int N, const int* __restrict__ pixel_ids,
+        const uint2* __restrict__ ranges,
+        const uint32_t* __restrict__ point_list,
+        int W, int H,
+        const float2* __restrict__ points_xy_image,
+        const float* __restrict__ features,
+        const float4* __restrict__ conic_opacity,
+        float* __restrict__ final_T,
+        uint32_t* __restrict__ n_contrib,
+        const float* __restrict__ bg_color,
+        float* __restrict__ out_color,
+        const float* __restrict__ depth,
+        float* __restrict__ out_depth)
+{
+        const int warp = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+        const int lane = threadIdx.x % 32;
+        if (warp >= N)
+                return;
+        const int pix_id = pixel_ids[warp];
+
+        if (lane == 0)
+        {
+                final_T[pix_id] = 1.0f;
+                n_contrib[pix_id] = 0;
+                for (int ch = 0; ch < CHANNELS; ch++)
+                        out_color[ch * H * W + pix_id] = bg_color[ch];
+                out_depth[pix_id] = 15.0f;
+        }
+}
+
 void FORWARD::render(
 	const dim3 grid, dim3 block,
 	const uint2* ranges,
@@ -426,6 +460,24 @@ void FORWARD::render(
 		out_color,
 		depth,
 		out_depth);
+}
+
+void FORWARD::render_pixels(
+        int N, const int* pixel_ids,
+        const uint2* ranges, const uint32_t* point_list,
+        int W, int H,
+        const float2* means2D, const float* colors, const float4* conic_opacity,
+        float* final_T, uint32_t* n_contrib,
+        const float* bg_color, float* out_color,
+        const float* depth, float* out_depth)
+{
+        if (N == 0)
+                return;
+        const int blocks = (N + PIXEL_WARPS_PER_BLOCK - 1) / PIXEL_WARPS_PER_BLOCK;
+        renderPixelsCUDA<NUM_CHANNELS> << <blocks, PIXEL_WARPS_PER_BLOCK * 32 >> > (
+                N, pixel_ids, ranges, point_list, W, H,
+                means2D, colors, conic_opacity, final_T, n_contrib,
+                bg_color, out_color, depth, out_depth);
 }
 
 void FORWARD::preprocess(int P, int D, int M,

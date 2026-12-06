@@ -52,7 +52,8 @@ RasterizeGaussiansCUDA(
 	const int degree,
 	const torch::Tensor& campos,
 	const bool prefiltered,
-	const c10::optional<torch::Tensor>& pixel_mask)
+	const c10::optional<torch::Tensor>& pixel_mask,
+	const c10::optional<torch::Tensor>& pixel_ids)
 {
   if (means3D.ndimension() != 2 || means3D.size(1) != 3) {
     AT_ERROR("means3D must have dimensions (num_points, 3)");
@@ -73,6 +74,20 @@ RasterizeGaussiansCUDA(
                 "pixel_mask must be a boolean tensor of shape (image_height, image_width)");
     contiguous_mask = mask.contiguous();
     pixel_mask_ptr = contiguous_mask.data_ptr<bool>();
+  }
+
+  const int* pixel_ids_ptr = nullptr;
+  int num_pixels = 0;
+  torch::Tensor contiguous_ids;
+  if (pixel_ids.has_value()) {
+    const auto& ids = *pixel_ids;
+    TORCH_CHECK(ids.is_cuda() && ids.device() == means3D.device(),
+                "pixel_ids must be on the same CUDA device as means3D");
+    TORCH_CHECK(ids.scalar_type() == torch::kInt32 && ids.dim() == 1,
+                "pixel_ids must be a 1-D int32 tensor of flat pixel indices (y * W + x)");
+    contiguous_ids = ids.contiguous();
+    pixel_ids_ptr = contiguous_ids.data_ptr<int>();
+    num_pixels = ids.size(0);
   }
 
   auto int_opts = means3D.options().dtype(torch::kInt32);
@@ -122,6 +137,8 @@ RasterizeGaussiansCUDA(
 		tan_fovy,
 		prefiltered,
 		pixel_mask_ptr,
+		pixel_ids_ptr,
+		num_pixels,
 		out_color.contiguous().data<float>(),
 		out_depth.contiguous().data<float>(),
 		radii.contiguous().data<int>());

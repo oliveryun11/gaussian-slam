@@ -25,6 +25,7 @@ def rasterize_gaussians(
     cov3Ds_precomp,
     raster_settings,
     pixel_mask=None,
+    pixel_ids=None,
 ):
     """Render an image, leaving pixels outside an optional boolean mask at zero."""
     return _RasterizeGaussians.apply(
@@ -38,6 +39,7 @@ def rasterize_gaussians(
         cov3Ds_precomp,
         raster_settings,
         pixel_mask,
+        pixel_ids,
     )
 
 class _RasterizeGaussians(torch.autograd.Function):
@@ -54,6 +56,7 @@ class _RasterizeGaussians(torch.autograd.Function):
         cov3Ds_precomp,
         raster_settings,
         pixel_mask,
+        pixel_ids,
     ):
 
         # Restructure arguments the way that the C++ lib expects them
@@ -77,6 +80,7 @@ class _RasterizeGaussians(torch.autograd.Function):
             raster_settings.campos,
             raster_settings.prefiltered,
             pixel_mask,
+            pixel_ids,
         )
 
         # Invoke C++/CUDA rasterizer
@@ -133,6 +137,7 @@ class _RasterizeGaussians(torch.autograd.Function):
             grad_cov3Ds_precomp,
             None,
             None,
+            None,
         )
 
         return grads
@@ -166,7 +171,7 @@ class GaussianRasterizer(nn.Module):
             
         return visible
 
-    def forward(self, means3D, means2D, opacities, shs = None, colors_precomp = None, scales = None, rotations = None, cov3D_precomp = None, pixel_mask=None):
+    def forward(self, means3D, means2D, opacities, shs = None, colors_precomp = None, scales = None, rotations = None, cov3D_precomp = None, pixel_mask=None, pixel_ids=None):
         
         raster_settings = self.raster_settings
 
@@ -200,5 +205,6 @@ class GaussianRasterizer(nn.Module):
             cov3D_precomp,
             raster_settings,
             pixel_mask,
+            pixel_ids,
         )
 
