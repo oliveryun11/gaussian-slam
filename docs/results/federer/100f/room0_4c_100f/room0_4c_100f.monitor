@@ -1,0 +1,6 @@
+# room0_4c_100f on GPU 7, pid 4097510, 26adfe1 Merge remote-tracking branch 'origin/pixel-backward-pose' into pixel-forward, args: NUM_FRAMES=100 SAMPLE_RATIO=0.1 MAP_SAMPLE_RATIO=0.25 PYTHONPATH=/work8/oyun/gslam/raster_pixel_bwd TRACK_RASTER=pixel MAP_RASTER=pixel FUSE_POSE=1
+2026-12-07 09:37:04 load=74.71 cores_busy=36.2/96 gpu=[77 %, 2083 MiB] others=[]
+2026-12-07 09:38:04 load=62.21 cores_busy=35.0/96 gpu=[74 %, 2401 MiB] others=[]
+2026-12-07 09:39:04 load=83.14 cores_busy=50.9/96 gpu=[0 %, 2845 MiB] others=[]
+2026-12-07 09:40:04 load=107.49 cores_busy=75.9/96 gpu=[0 %, 2845 MiB] others=[]
+2026-12-07 09:41:05 load=98.62 cores_busy=51.4/96 gpu=[0 %, 4 MiB] others=[]

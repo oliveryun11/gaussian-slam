@@ -2,7 +2,7 @@
 configs/local
 data/
 experiments/
-results/
+/results/
 wandb/
 
 # Byte-compiled / optimized / DLL files

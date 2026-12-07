@@ -1,0 +1,6 @@
+# room0_pixel_100f on GPU 7, pid 4043698, 96e2b87 python plumbing for pixel sampling forward pass, args: NUM_FRAMES=100 SAMPLE_RATIO=0.1 MAP_SAMPLE_RATIO=0.25 PYTHONPATH=/work8/oyun/gslam/raster_pixel PIXEL_KERNELS=1
+2026-12-07 09:15:59 load=93.09 cores_busy=46.2/96 gpu=[93 %, 1991 MiB] others=[]
+2026-12-07 09:16:59 load=83.38 cores_busy=36.2/96 gpu=[95 %, 2199 MiB] others=[]
+2026-12-07 09:17:59 load=80.06 cores_busy=38.7/96 gpu=[0 %, 2625 MiB] others=[]
+2026-12-07 09:19:00 load=125.96 cores_busy=74.9/96 gpu=[0 %, 2627 MiB] others=[]
+2026-12-07 09:20:00 load=113.43 cores_busy=61.4/96 gpu=[0 %, 4 MiB] others=[]
