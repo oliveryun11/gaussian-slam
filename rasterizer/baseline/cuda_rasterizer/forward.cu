@@ -421,6 +421,8 @@ renderPixelsCUDA(
         const unsigned FULL = 0xffffffffu;
 
         const int pix_id = pixel_ids[warp];
+        if (pix_id < 0 || pix_id >= W * H)
+                return;
         const int px = pix_id % W, py = pix_id / W;
         const float2 pixf = { (float)px, (float)py };
         const int horizontal_blocks = (W + BLOCK_X - 1) / BLOCK_X;

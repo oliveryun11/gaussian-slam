@@ -216,17 +216,29 @@ def sample_pixel_mask(like, ratio):
     indices = torch.randperm(pixel_count, device=like.device)[:sample_count]
     mask = torch.zeros(pixel_count, dtype=torch.bool, device=like.device)
     mask[indices] = True
-    return mask.view_as(like), sample_count
+    return mask.view_as(like), indices
 
 def get_loss(params, curr_data, variables, iter_time_idx, loss_weights, use_sil_for_loss,
              sil_thres, use_l1, ignore_outlier_depth_loss, tracking=False, 
              mapping=False, do_ba=False, plot_dir=None, visualize_tracking_loss=False, tracking_iteration=None,
-             pixel_mask=None):
+             pixel_mask=None, pixel_ids=None, fuse_pose=False):
     with torch.cuda.nvtx.range("prep"):
         # Initialize Loss Dictionary
         losses = {}
 
-        if tracking:
+        pose = None
+        if tracking and fuse_pose and params['log_scales'].shape[1] == 1:
+            # Keep quaternion normalization in autograd. CUDA reduces the large
+            # camera-space Gaussian gradient into this small affine matrix.
+            rotation = build_rotation(F.normalize(params['cam_unnorm_rots'][..., iter_time_idx]))[0]
+            translation = params['cam_trans'][..., iter_time_idx].reshape(3, 1)
+            pose = torch.cat((rotation, translation), dim=1)
+            world_means = params['means3D'].detach()
+            transformed_gaussians = {
+                'means3D': (pose.detach() @ F.pad(world_means, (0, 1), value=1).T).T.contiguous(),
+                'unnorm_rotations': params['unnorm_rotations'].detach(),
+            }
+        elif tracking:
             # Get current frame Gaussians, where only the camera pose gets gradient
             transformed_gaussians = transform_to_frame(params, iter_time_idx, 
                                                 gaussians_grad=False,
@@ -253,9 +265,18 @@ def get_loss(params, curr_data, variables, iter_time_idx, loss_weights, use_sil_
         depth_sil_rendervar = transformed_params2depthplussilhouette(params, curr_data['w2c'],
                                                                     transformed_gaussians)
 
+    if pose is not None:
+        rendervar.update(pose=pose, world_means=world_means)
+        depth_sil_rendervar.update(pose=pose, world_means=world_means,
+                                   depth_row=curr_data['w2c'][2, :3])
+
     # RGB Rendering
     rendervar['means2D'].retain_grad()
-    if pixel_mask is not None:
+    if pixel_ids is not None:
+        rendervar['pixel_ids'] = pixel_ids
+        if not ignore_outlier_depth_loss:
+            depth_sil_rendervar['pixel_ids'] = pixel_ids
+    elif pixel_mask is not None:
         render_mask = pixel_mask.squeeze(0)
         rendervar['pixel_mask'] = render_mask
         # Outlier rejection computes its depth-error median over the full image.
@@ -492,6 +513,9 @@ def rgbd_slam(config: dict):
     pixel_sample_ratio = config['tracking'].get('pixel_sample_ratio', 1.0)
     if not 0 < pixel_sample_ratio <= 1:
         raise ValueError("tracking.pixel_sample_ratio must be in (0, 1]")
+    tracking_rasterizer = config['tracking'].get('rasterizer', 'tile')
+    if tracking_rasterizer not in ('tile', 'pixel'):
+        raise ValueError("tracking.rasterizer must be 'tile' or 'pixel'")
     map_sample_ratio = config['mapping'].get('pixel_sample_ratio', 1.0)
     if not 0 < map_sample_ratio <= 1:
         raise ValueError("mapping.pixel_sample_ratio must be in (0, 1]")
@@ -742,13 +766,21 @@ def rgbd_slam(config: dict):
             do_continue_slam = False
             num_iters_tracking = config['tracking']['num_iters']
             tracking_pixel_mask = None
+            tracking_pixel_ids = None
             tracking_loss_weights = config['tracking']['loss_weights']
             if pixel_sample_ratio < 1:
                 # Use the same sample for each pose candidate in this frame.
-                tracking_pixel_mask, sample_count = sample_pixel_mask(tracking_curr_data['depth'], pixel_sample_ratio)
+                tracking_pixel_mask, sampled_indices = sample_pixel_mask(tracking_curr_data['depth'], pixel_sample_ratio)
                 # Estimate the full-image loss sum to preserve the stopping threshold's scale.
-                loss_scale = tracking_pixel_mask.numel() / sample_count
+                loss_scale = tracking_pixel_mask.numel() / sampled_indices.numel()
                 tracking_loss_weights = {key: weight * loss_scale for key, weight in tracking_loss_weights.items()}
+            if tracking_rasterizer == 'pixel':
+                if tracking_pixel_mask is None:
+                    tracking_depth = tracking_curr_data['depth']
+                    tracking_pixel_ids = torch.arange(tracking_depth.numel(), device=tracking_depth.device,
+                                                      dtype=torch.int32)
+                else:
+                    tracking_pixel_ids = sampled_indices.to(torch.int32)
             progress_bar = tqdm(range(num_iters_tracking), desc=f"Tracking Time Step: {time_idx}")
             while True:
                 with torch.cuda.nvtx.range("tracking_iter"):
@@ -758,7 +790,8 @@ def rgbd_slam(config: dict):
                                                     config['tracking']['use_sil_for_loss'], config['tracking']['sil_thres'],
                                                     config['tracking']['use_l1'], config['tracking']['ignore_outlier_depth_loss'], tracking=True,
                                                     plot_dir=eval_dir, visualize_tracking_loss=config['tracking']['visualize_tracking_loss'],
-                                                    tracking_iteration=iter, pixel_mask=tracking_pixel_mask)
+                                                    tracking_iteration=iter, pixel_mask=tracking_pixel_mask,
+                                                    pixel_ids=tracking_pixel_ids, fuse_pose=tracking_rasterizer == 'pixel')
                     if config['use_wandb']:
                         # Report Loss
                         wandb_tracking_step = report_loss(losses, wandb_run, wandb_tracking_step, tracking=True)

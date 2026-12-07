@@ -11,6 +11,7 @@ import torch
 from diff_gaussian_rasterization import GaussianRasterizer
 
 from utils.recon_helpers import setup_camera
+from utils.slam_external import build_rotation
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
@@ -83,7 +84,7 @@ class SampledRasterizerTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "pixel_mask must"):
                     self.renderer(**self.inputs, pixel_mask=mask)
 
-    def check_pixel_forward(self, inputs, coverage):
+    def check_pixel_render(self, inputs, coverage):
         sparse = self.random(self.width, self.height).T < coverage
         sparse[:16, :16] = False                       # leave a whole tile unsampled
         ids = sparse.flatten().nonzero().squeeze(1).int()
@@ -91,7 +92,7 @@ class SampledRasterizerTest(unittest.TestCase):
         pix_color, _, pix_depth = self.renderer(**inputs, pixel_ids=ids)
         torch.testing.assert_close(pix_color, tile_color, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(pix_depth, tile_depth, atol=1e-5, rtol=1e-5)
-        # Gradients through the tile backward must not depend on which forward ran.
+        # Compare the warp-based gradient with the masked tile reference.
         upstream = 2 * self.random(*tile_color.shape) - 1
         tensors = tuple(inputs.values())
         expected = torch.autograd.grad(tile_color, tensors, upstream)
@@ -100,10 +101,10 @@ class SampledRasterizerTest(unittest.TestCase):
             with self.subTest(gradient=key):
                 torch.testing.assert_close(gradient, reference, atol=3e-4, rtol=1e-4)
 
-    def test_pixel_forward_matches_tile_forward(self):
-        self.check_pixel_forward(self.inputs, coverage=0.3)
+    def test_pixel_render_matches_tile(self):
+        self.check_pixel_render(self.inputs, coverage=0.3)
 
-    def test_pixel_forward_dense_scene(self):
+    def test_pixel_render_dense_scene(self):
         # Many fairly opaque Gaussians: tile lists longer than 32, early termination, depth crossing.
         n = 512
         means = self.random(n, 3) * 0.7 - 0.35
@@ -118,4 +119,47 @@ class SampledRasterizerTest(unittest.TestCase):
         }
         for tensor in inputs.values():
             tensor.requires_grad_()
-        self.check_pixel_forward(inputs, coverage=0.3)
+        self.check_pixel_render(inputs, coverage=0.3)
+
+    def test_empty_pixel_ids_produce_zero_gradients(self):
+        ids = torch.empty(0, device="cuda", dtype=torch.int32)
+        color, _, depth = self.renderer(**self.inputs, pixel_ids=ids)
+        torch.testing.assert_close(color, torch.zeros_like(color))
+        torch.testing.assert_close(depth, torch.zeros_like(depth))
+        for gradient in torch.autograd.grad(color.sum(), tuple(self.inputs.values())):
+            torch.testing.assert_close(gradient, torch.zeros_like(gradient))
+
+    def test_fused_tracking_pose_matches_autograd(self):
+        device = self.inputs["means3D"].device
+        world = self.inputs["means3D"].detach().repeat(5, 1)
+        world[::10, 2] = -1  # Culled Gaussians still participate in block reductions.
+        count = len(world)
+        homogeneous = torch.nn.functional.pad(world, (0, 1), value=1)
+        quaternion = torch.tensor([[1., .05, -.04, .02]], device=device, requires_grad=True)
+        translation = torch.tensor([.04, -.03, .08], device=device, requires_grad=True)
+        rotation = build_rotation(torch.nn.functional.normalize(quaternion))[0]
+        pose = torch.cat((rotation, translation[:, None]), dim=1)
+        means = (pose @ homogeneous.T).T.contiguous()
+        fixed_depth_row = torch.tensor([.12, -.08, .99], device=device)
+        z = means @ fixed_depth_row + .15
+        depth_features = torch.stack((z, torch.ones_like(z), z.square()), dim=1)
+        mask = self.random(self.height, self.width) < .2
+        ids = mask.flatten().nonzero().flatten().int()
+        inputs = {
+            "means2D": torch.zeros_like(world),
+            "scales": torch.full_like(world, .12),
+            "rotations": self.inputs["rotations"].detach().repeat(5, 1),
+            "opacities": torch.full((count, 1), .25, device=device),
+        }
+        for features, depth_row in ((self.random(count, 3), None), (depth_features, fixed_depth_row)):
+            with self.subTest(depth=depth_row is not None):
+                reference, _, _ = self.renderer(**inputs, means3D=means,
+                                                colors_precomp=features, pixel_mask=mask)
+                fused, _, _ = self.renderer(**inputs, means3D=means.detach(),
+                                            colors_precomp=features.detach(), pixel_ids=ids,
+                                            pose=pose, world_means=world, depth_row=depth_row)
+                upstream = 2 * self.random(*reference.shape) - 1
+                expected = torch.autograd.grad(reference, (quaternion, translation), upstream, retain_graph=True)
+                actual = torch.autograd.grad(fused, (quaternion, translation), upstream, retain_graph=True)
+                for gradient, target in zip(actual, expected):
+                    torch.testing.assert_close(gradient, target, atol=1e-3, rtol=3e-4)

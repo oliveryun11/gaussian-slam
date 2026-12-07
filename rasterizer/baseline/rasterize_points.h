@@ -38,7 +38,7 @@ RasterizeGaussiansCUDA(
 	const c10::optional<torch::Tensor>& pixel_mask,
 	const c10::optional<torch::Tensor>& pixel_ids);
 
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
  RasterizeGaussiansBackwardCUDA(
  	const torch::Tensor& background,
 	const torch::Tensor& means3D,
@@ -59,7 +59,10 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 	const torch::Tensor& geomBuffer,
 	const int R,
 	const torch::Tensor& binningBuffer,
-	const torch::Tensor& imageBuffer);
+	const torch::Tensor& imageBuffer,
+	const c10::optional<torch::Tensor>& pixel_ids,
+	const c10::optional<torch::Tensor>& world_means,
+	const c10::optional<torch::Tensor>& depth_row);
 		
 torch::Tensor markVisible(
 		torch::Tensor& means3D,
