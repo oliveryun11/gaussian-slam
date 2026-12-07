@@ -77,7 +77,7 @@ RasterizeGaussiansCUDA(
   }
 
   const int* pixel_ids_ptr = nullptr;
-  int num_pixels = 0;
+  int num_pixels = -1;
   torch::Tensor contiguous_ids;
   if (pixel_ids.has_value()) {
     const auto& ids = *pixel_ids;
@@ -146,7 +146,7 @@ RasterizeGaussiansCUDA(
   return std::make_tuple(rendered, out_color, radii, geomBuffer, binningBuffer, imgBuffer, out_depth);
 }
 
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
  RasterizeGaussiansBackwardCUDA(
  	const torch::Tensor& background,
 	const torch::Tensor& means3D,
@@ -167,7 +167,10 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 	const torch::Tensor& geomBuffer,
 	const int R,
 	const torch::Tensor& binningBuffer,
-	const torch::Tensor& imageBuffer) 
+	const torch::Tensor& imageBuffer,
+	const c10::optional<torch::Tensor>& pixel_ids,
+	const c10::optional<torch::Tensor>& world_means,
+	const c10::optional<torch::Tensor>& depth_row)
 {
   const int P = means3D.size(0);
   const int H = dL_dout_color.size(1);
@@ -189,8 +192,12 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
   torch::Tensor dL_dscales = torch::zeros({P, 3}, means3D.options());
   torch::Tensor dL_drotations = torch::zeros({P, 4}, means3D.options());
   
+  torch::Tensor dL_dpose;
+  if (world_means.has_value())
+    dL_dpose = torch::zeros({3, 4}, means3D.options());
+
   if(P != 0)
-  {  
+  {
 	  CudaRasterizer::Rasterizer::backward(P, degree, M, R,
 	  background.contiguous().data<float>(),
 	  W, H, 
@@ -219,10 +226,15 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 	  dL_dcov3D.contiguous().data<float>(),
 	  dL_dsh.contiguous().data<float>(),
 	  dL_dscales.contiguous().data<float>(),
-	  dL_drotations.contiguous().data<float>());
+	  dL_drotations.contiguous().data<float>(),
+	  pixel_ids.has_value() ? pixel_ids->data_ptr<int>() : nullptr,
+	  pixel_ids.has_value() ? pixel_ids->numel() : -1,
+	  world_means.has_value() ? world_means->data_ptr<float>() : nullptr,
+	  depth_row.has_value() ? depth_row->data_ptr<float>() : nullptr,
+	  dL_dpose.defined() ? dL_dpose.data_ptr<float>() : nullptr);
   }
 
-  return std::make_tuple(dL_dmeans2D, dL_dcolors, dL_dopacity, dL_dmeans3D, dL_dcov3D, dL_dsh, dL_dscales, dL_drotations);
+  return std::make_tuple(dL_dmeans2D, dL_dcolors, dL_dopacity, dL_dmeans3D, dL_dcov3D, dL_dsh, dL_dscales, dL_drotations, dL_dpose);
 }
 
 torch::Tensor markVisible(

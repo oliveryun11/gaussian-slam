@@ -37,6 +37,13 @@ namespace BACKWARD
 		float* dL_dopacity,
 		float* dL_dcolors);
 
+	void render_pixels(
+		int N, const int* pixel_ids, const uint2* ranges, const uint32_t* point_list,
+		int W, int H, const float* bg_color, const float2* means2D,
+		const float4* conic_opacity, const float* colors, const float* final_Ts,
+		const uint32_t* n_contrib, const float* dL_dpixels, float3* dL_dmean2D,
+		float4* dL_dconic2D, float* dL_dopacity, float* dL_dcolors);
+
 	void preprocess(
 		int P, int D, int M,
 		const float3* means,
@@ -59,7 +66,9 @@ namespace BACKWARD
 		float* dL_dcov3D,
 		float* dL_dsh,
 		glm::vec3* dL_dscale,
-		glm::vec4* dL_drot);
+		glm::vec4* dL_drot,
+		const float3* world_means, const float* depth_row,
+		const float* colors_precomp, float* dL_dpose);
 }
 
 #endif

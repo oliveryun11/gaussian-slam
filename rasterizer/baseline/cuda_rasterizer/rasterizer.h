@@ -83,7 +83,9 @@ namespace CudaRasterizer
 			float* dL_dcov3D,
 			float* dL_dsh,
 			float* dL_dscale,
-			float* dL_drot);
+			float* dL_drot,
+			const int* pixel_ids, int num_pixels,
+			const float* world_means, const float* depth_row, float* dL_dpose);
 	};
 };
 

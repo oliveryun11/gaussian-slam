@@ -26,8 +26,31 @@ def rasterize_gaussians(
     raster_settings,
     pixel_mask=None,
     pixel_ids=None,
+    pose=None,
+    world_means=None,
+    depth_row=None,
 ):
-    """Render an image, leaving pixels outside an optional boolean mask at zero."""
+    """Render into a dense image, optionally using unique flat pixel IDs.
+
+    For fused pose gradients, supply detached camera-space means and features
+    together with their world-space means and the differentiable 3x4 pose.
+    Depth features additionally take the fixed camera transform's Z row.
+    """
+    if pose is not None:
+        if pose.shape != (3, 4) or world_means is None or world_means.shape != means3D.shape:
+            raise ValueError("Fused pose backward requires a 3x4 pose and matching world means")
+        for tensor in (pose, world_means, depth_row):
+            if tensor is not None and (tensor.device != means3D.device or tensor.dtype != means3D.dtype):
+                raise ValueError("Pose inputs must match the rasterizer device and dtype")
+        if depth_row is not None and (depth_row.shape != (3,) or colors_precomp.shape != means3D.shape):
+            raise ValueError("Fused depth backward requires a 3-element depth row and packed depth features")
+        world_means = world_means.contiguous()
+        if depth_row is not None:
+            depth_row = depth_row.contiguous()
+    elif world_means is not None or depth_row is not None:
+        raise ValueError("World means and depth row require a pose")
+    if pixel_ids is not None:
+        pixel_ids = pixel_ids.contiguous()
     return _RasterizeGaussians.apply(
         means3D,
         means2D,
@@ -40,6 +63,9 @@ def rasterize_gaussians(
         raster_settings,
         pixel_mask,
         pixel_ids,
+        pose,
+        world_means,
+        depth_row,
     )
 
 class _RasterizeGaussians(torch.autograd.Function):
@@ -57,6 +83,9 @@ class _RasterizeGaussians(torch.autograd.Function):
         raster_settings,
         pixel_mask,
         pixel_ids,
+        pose,
+        world_means,
+        depth_row,
     ):
 
         # Restructure arguments the way that the C++ lib expects them
@@ -90,7 +119,7 @@ class _RasterizeGaussians(torch.autograd.Function):
         # Keep relevant tensors for backward
         ctx.raster_settings = raster_settings
         ctx.num_rendered = num_rendered
-        ctx.save_for_backward(colors_precomp, means3D, scales, rotations, cov3Ds_precomp, radii, sh, geomBuffer, binningBuffer, imgBuffer)
+        ctx.save_for_backward(colors_precomp, means3D, scales, rotations, cov3Ds_precomp, radii, sh, geomBuffer, binningBuffer, imgBuffer, pixel_ids, world_means, depth_row)
         return color, radii, depth
 
     @staticmethod
@@ -99,7 +128,7 @@ class _RasterizeGaussians(torch.autograd.Function):
         # Restore necessary values from context
         num_rendered = ctx.num_rendered
         raster_settings = ctx.raster_settings
-        colors_precomp, means3D, scales, rotations, cov3Ds_precomp, radii, sh, geomBuffer, binningBuffer, imgBuffer = ctx.saved_tensors
+        colors_precomp, means3D, scales, rotations, cov3Ds_precomp, radii, sh, geomBuffer, binningBuffer, imgBuffer, pixel_ids, world_means, depth_row = ctx.saved_tensors
 
         # Restructure args as C++ method expects them
         args = (raster_settings.bg,
@@ -121,10 +150,13 @@ class _RasterizeGaussians(torch.autograd.Function):
                 geomBuffer,
                 num_rendered,
                 binningBuffer,
-                imgBuffer)
+                imgBuffer,
+                pixel_ids,
+                world_means,
+                depth_row)
 
         # Compute gradients for relevant tensors by invoking backward method
-        grad_means2D, grad_colors_precomp, grad_opacities, grad_means3D, grad_cov3Ds_precomp, grad_sh, grad_scales, grad_rotations = _C.rasterize_gaussians_backward(*args)        
+        grad_means2D, grad_colors_precomp, grad_opacities, grad_means3D, grad_cov3Ds_precomp, grad_sh, grad_scales, grad_rotations, grad_pose = _C.rasterize_gaussians_backward(*args)
 
         grads = (
             grad_means3D,
@@ -136,6 +168,9 @@ class _RasterizeGaussians(torch.autograd.Function):
             grad_rotations,
             grad_cov3Ds_precomp,
             None,
+            None,
+            None,
+            grad_pose if world_means is not None else None,
             None,
             None,
         )
@@ -171,7 +206,8 @@ class GaussianRasterizer(nn.Module):
             
         return visible
 
-    def forward(self, means3D, means2D, opacities, shs = None, colors_precomp = None, scales = None, rotations = None, cov3D_precomp = None, pixel_mask=None, pixel_ids=None):
+    def forward(self, means3D, means2D, opacities, shs = None, colors_precomp = None, scales = None, rotations = None, cov3D_precomp = None, pixel_mask=None, pixel_ids=None,
+                pose=None, world_means=None, depth_row=None):
         
         raster_settings = self.raster_settings
 
@@ -206,5 +242,8 @@ class GaussianRasterizer(nn.Module):
             raster_settings,
             pixel_mask,
             pixel_ids,
+            pose,
+            world_means,
+            depth_row,
         )
 

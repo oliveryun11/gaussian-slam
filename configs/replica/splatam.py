@@ -22,7 +22,6 @@ config = dict(
     workdir=f"./experiments/{group_name}",
     run_name=run_name,
     seed=seed,
-    use_pixel_kernels=False, # Render sampled pixels with the warp-per-pixel kernel (needs pixel_sample_ratio < 1)
     primary_device=primary_device,
     map_every=map_every, # Mapping every nth frame
     keyframe_every=keyframe_every, # Keyframe every nth frame
@@ -58,6 +57,8 @@ config = dict(
         num_frames=-1,
     ),
     tracking=dict(
+        rasterizer="tile", # "tile" or "pixel" (warp-per-pixel forward and backward)
+        fuse_pose=False, # Fuse the pose gradient into the pixel backward (needs rasterizer="pixel", isotropic)
         pixel_sample_ratio=1.0, # Fraction of image pixels used for tracking (1.0 uses the full image)
         use_gt_poses=False, # Use GT Poses for Tracking
         forward_prop=True, # Forward Propagate Poses
@@ -81,6 +82,7 @@ config = dict(
         ),
     ),
     mapping=dict(
+        rasterizer="tile", # "tile" or "pixel" (warp-per-pixel forward and backward)
         pixel_sample_ratio=1.0, # Fraction of image pixels used per mapping
         num_iters=mapping_iters,
         add_new_gaussians=True,

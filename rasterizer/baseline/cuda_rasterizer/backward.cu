@@ -343,7 +343,7 @@ __device__ void computeCov3D(int idx, const glm::vec3 scale, float mod, const gl
 // Backward pass of the preprocessing steps, except
 // for the covariance computation and inversion
 // (those are handled by a previous kernel call)
-template<int C>
+template<bool FusePose>
 __global__ void preprocessCUDA(
 	int P, int D, int M,
 	const float3* means,
@@ -361,38 +361,82 @@ __global__ void preprocessCUDA(
 	float* dL_dcov3D,
 	float* dL_dsh,
 	glm::vec3* dL_dscale,
-	glm::vec4* dL_drot)
+	glm::vec4* dL_drot,
+	const float3* world_means, const float* depth_row,
+	const float* colors_precomp, float* dL_dpose)
 {
-	auto idx = cg::this_grid().thread_rank();
-	if (idx >= P || !(radii[idx] > 0))
+	const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+	const bool visible = idx < P && radii[idx] > 0;
+	if (!FusePose && !visible)
 		return;
 
-	float3 m = means[idx];
+	if (visible)
+	{
+		float3 m = means[idx];
 
-	// Taking care of gradients from the screenspace points
-	float4 m_hom = transformPoint4x4(m, proj);
-	float m_w = 1.0f / (m_hom.w + 0.0000001f);
+		// Taking care of gradients from the screenspace points
+		float4 m_hom = transformPoint4x4(m, proj);
+		float m_w = 1.0f / (m_hom.w + 0.0000001f);
 
-	// Compute loss gradient w.r.t. 3D means due to gradients of 2D means
-	// from rendering procedure
-	glm::vec3 dL_dmean;
-	float mul1 = (proj[0] * m.x + proj[4] * m.y + proj[8] * m.z + proj[12]) * m_w * m_w;
-	float mul2 = (proj[1] * m.x + proj[5] * m.y + proj[9] * m.z + proj[13]) * m_w * m_w;
-	dL_dmean.x = (proj[0] * m_w - proj[3] * mul1) * dL_dmean2D[idx].x + (proj[1] * m_w - proj[3] * mul2) * dL_dmean2D[idx].y;
-	dL_dmean.y = (proj[4] * m_w - proj[7] * mul1) * dL_dmean2D[idx].x + (proj[5] * m_w - proj[7] * mul2) * dL_dmean2D[idx].y;
-	dL_dmean.z = (proj[8] * m_w - proj[11] * mul1) * dL_dmean2D[idx].x + (proj[9] * m_w - proj[11] * mul2) * dL_dmean2D[idx].y;
+		// Compute loss gradient w.r.t. 3D means due to gradients of 2D means
+		// from rendering procedure
+		glm::vec3 dL_dmean;
+		float mul1 = (proj[0] * m.x + proj[4] * m.y + proj[8] * m.z + proj[12]) * m_w * m_w;
+		float mul2 = (proj[1] * m.x + proj[5] * m.y + proj[9] * m.z + proj[13]) * m_w * m_w;
+		dL_dmean.x = (proj[0] * m_w - proj[3] * mul1) * dL_dmean2D[idx].x + (proj[1] * m_w - proj[3] * mul2) * dL_dmean2D[idx].y;
+		dL_dmean.y = (proj[4] * m_w - proj[7] * mul1) * dL_dmean2D[idx].x + (proj[5] * m_w - proj[7] * mul2) * dL_dmean2D[idx].y;
+		dL_dmean.z = (proj[8] * m_w - proj[11] * mul1) * dL_dmean2D[idx].x + (proj[9] * m_w - proj[11] * mul2) * dL_dmean2D[idx].y;
 
-	// That's the second part of the mean gradient. Previous computation
-	// of cov2D and following SH conversion also affects it.
-	dL_dmeans[idx] += dL_dmean;
+		// That's the second part of the mean gradient. Previous computation
+		// of cov2D and following SH conversion also affects it.
+		dL_dmeans[idx] += dL_dmean;
 
-	// Compute gradient updates due to computing colors from SHs
-	if (shs)
-		computeColorFromSH(idx, D, M, (glm::vec3*)means, *campos, shs, clamped, (glm::vec3*)dL_dcolor, (glm::vec3*)dL_dmeans, (glm::vec3*)dL_dsh);
+		// Compute gradient updates due to computing colors from SHs
+		if (shs)
+			computeColorFromSH(idx, D, M, (glm::vec3*)means, *campos, shs, clamped, (glm::vec3*)dL_dcolor, (glm::vec3*)dL_dmeans, (glm::vec3*)dL_dsh);
 
-	// Compute gradient updates due to computing covariance from scale/rotation
-	if (scales)
-		computeCov3D(idx, scales[idx], scale_modifier, rotations[idx], dL_dcov3D, dL_dscale, dL_drot);
+		// Compute gradient updates due to computing covariance from scale/rotation
+		if (scales)
+			computeCov3D(idx, scales[idx], scale_modifier, rotations[idx], dL_dcov3D, dL_dscale, dL_drot);
+	}
+
+	if (FusePose)
+	{
+		// For p_camera = R * p_world + t, the pose VJP is the
+		// outer product of the camera-space mean gradient and [p_world, 1].
+		float3 world = {};
+		glm::vec3 grad(0.0f);
+		if (visible)
+		{
+			world = world_means[idx];
+			grad = dL_dmeans[idx];
+			if (depth_row)
+			{
+				const float z = colors_precomp[idx * 3];
+				const float dz = dL_dcolor[idx * 3] + 2.0f * z * dL_dcolor[idx * 3 + 2];
+				grad += dz * glm::vec3(depth_row[0], depth_row[1], depth_row[2]);
+			}
+		}
+		const float homogeneous[4] = {world.x, world.y, world.z, 1.0f};
+		__shared__ float warp_sums[12][8];
+		const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+		for (int component = 0; component < 12; ++component)
+		{
+			float value = grad[component / 4] * homogeneous[component % 4];
+			for (int offset = 16; offset > 0; offset /= 2)
+				value += __shfl_down_sync(0xffffffffu, value, offset);
+			if (lane == 0)
+				warp_sums[component][warp] = value;
+		}
+		__syncthreads();
+		if (threadIdx.x < 12)
+		{
+			float sum = 0.0f;
+			for (int i = 0; i < 8; ++i)
+				sum += warp_sums[threadIdx.x][i];
+			atomicAdd(dL_dpose + threadIdx.x, sum);
+		}
+	}
 }
 
 // Backward version of the rendering procedure.
@@ -567,6 +611,130 @@ renderCUDA(
 	}
 }
 
+// A warp walks one pixel's tile list in reverse, 32 Gaussians at a time.
+template <uint32_t C>
+__global__ void backwardPixelsCUDA(
+	int N, const int* pixel_ids, const uint2* ranges, const uint32_t* point_list,
+	int W, int H, const float* bg_color, const float2* means2D,
+	const float4* conic_opacity, const float* colors, const float* final_Ts,
+	const uint32_t* n_contrib, const float* dL_dpixels, float3* dL_dmean2D,
+	float4* dL_dconic2D, float* dL_dopacity, float* dL_dcolors)
+{
+	constexpr unsigned full_warp = 0xffffffffu;
+	const int warp = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+	const int lane = threadIdx.x % 32;
+	if (warp >= N)
+		return;
+
+	const int pixel = pixel_ids[warp];
+	if (pixel < 0 || pixel >= W * H)
+		return;
+	const int last = n_contrib[pixel];
+	float upstream[C], tail[C];
+	bool has_gradient = false;
+	for (int ch = 0; ch < C; ++ch)
+	{
+		upstream[ch] = dL_dpixels[ch * H * W + pixel];
+		tail[ch] = bg_color[ch];
+		has_gradient |= upstream[ch] != 0.0f;
+	}
+	if (!has_gradient || last == 0)
+		return;
+
+	const int x = pixel % W, y = pixel / W;
+	const int tiles_x = (W + BLOCK_X - 1) / BLOCK_X;
+	const uint2 range = ranges[(y / BLOCK_Y) * tiles_x + x / BLOCK_X];
+	float T_after = final_Ts[pixel];
+	for (int base = ((last - 1) / 32) * 32; base >= 0; base -= 32)
+	{
+		const int position = base + lane;
+		int gid = 0;
+		float2 delta = {};
+		float4 conic = {};
+		float G = 0.0f, alpha = 0.0f;
+		if (position < last)
+		{
+			gid = point_list[range.x + position];
+			const float2 mean = means2D[gid];
+			delta = {mean.x - x, mean.y - y};
+			conic = conic_opacity[gid];
+			const float power = -0.5f * (conic.x * delta.x * delta.x +
+				conic.z * delta.y * delta.y) - conic.y * delta.x * delta.y;
+			if (power <= 0.0f)
+			{
+				G = expf(power);
+				alpha = min(0.99f, conic.w * G);
+				if (alpha < 1.0f / 255.0f)
+					alpha = 0.0f;
+			}
+		}
+
+		// Scan the affine compositing operators (alpha * color, 1 - alpha).
+		// The exclusive suffix gives the color behind each Gaussian.
+		float keep = 1.0f - alpha;
+		float suffix[C], color[C];
+		for (int ch = 0; ch < C; ++ch)
+		{
+			color[ch] = alpha > 0.0f ? colors[gid * C + ch] : 0.0f;
+			suffix[ch] = alpha * color[ch];
+		}
+		for (int offset = 1; offset < 32; offset *= 2)
+		{
+			const float next_keep = __shfl_down_sync(full_warp, keep, offset);
+			for (int ch = 0; ch < C; ++ch)
+			{
+				const float next_color = __shfl_down_sync(full_warp, suffix[ch], offset);
+				if (lane + offset < 32)
+					suffix[ch] += keep * next_color;
+			}
+			if (lane + offset < 32)
+				keep *= next_keep;
+		}
+
+		const float T_before = T_after / keep;
+		const float behind_keep = __shfl_down_sync(full_warp, keep, 1);
+		float d_alpha = 0.0f;
+		for (int ch = 0; ch < C; ++ch)
+		{
+			const float behind_color = __shfl_down_sync(full_warp, suffix[ch], 1);
+			const float behind = lane == 31 ? tail[ch] : behind_color + behind_keep * tail[ch];
+			d_alpha += (color[ch] - behind) * upstream[ch];
+			tail[ch] = __shfl_sync(full_warp, suffix[ch] + keep * tail[ch], 0);
+		}
+		T_after = __shfl_sync(full_warp, T_before, 0);
+		if (alpha == 0.0f)
+			continue;
+
+		d_alpha *= T_before;
+		for (int ch = 0; ch < C; ++ch)
+			atomicAdd(&dL_dcolors[gid * C + ch], alpha * T_before * upstream[ch]);
+
+		const float d_G = conic.w * d_alpha;
+		const float gx = G * delta.x, gy = G * delta.y;
+		atomicAdd(&dL_dmean2D[gid].x, d_G * (-gx * conic.x - gy * conic.y) * (0.5f * W));
+		atomicAdd(&dL_dmean2D[gid].y, d_G * (-gy * conic.z - gx * conic.y) * (0.5f * H));
+		atomicAdd(&dL_dconic2D[gid].x, -0.5f * gx * delta.x * d_G);
+		atomicAdd(&dL_dconic2D[gid].y, -0.5f * gx * delta.y * d_G);
+		atomicAdd(&dL_dconic2D[gid].w, -0.5f * gy * delta.y * d_G);
+		atomicAdd(&dL_dopacity[gid], G * d_alpha);
+	}
+}
+
+void BACKWARD::render_pixels(
+	int N, const int* pixel_ids, const uint2* ranges, const uint32_t* point_list,
+	int W, int H, const float* bg_color, const float2* means2D,
+	const float4* conic_opacity, const float* colors, const float* final_Ts,
+	const uint32_t* n_contrib, const float* dL_dpixels, float3* dL_dmean2D,
+	float4* dL_dconic2D, float* dL_dopacity, float* dL_dcolors)
+{
+	constexpr int warps_per_block = 8;
+	if (N > 0)
+		backwardPixelsCUDA<NUM_CHANNELS><<<(N + warps_per_block - 1) / warps_per_block, warps_per_block * 32>>>(
+			N, pixel_ids, ranges, point_list, W, H, bg_color, means2D, conic_opacity,
+			colors, final_Ts, n_contrib, dL_dpixels, dL_dmean2D, dL_dconic2D,
+			dL_dopacity, dL_dcolors);
+}
+
 void BACKWARD::preprocess(
 	int P, int D, int M,
 	const float3* means3D,
@@ -589,7 +757,9 @@ void BACKWARD::preprocess(
 	float* dL_dcov3D,
 	float* dL_dsh,
 	glm::vec3* dL_dscale,
-	glm::vec4* dL_drot)
+	glm::vec4* dL_drot,
+	const float3* world_means, const float* depth_row,
+	const float* colors_precomp, float* dL_dpose)
 {
 	// Propagate gradients for the path of 2D conic matrix computation. 
 	// Somewhat long, thus it is its own kernel rather than being part of 
@@ -612,7 +782,9 @@ void BACKWARD::preprocess(
 	// Propagate gradients for remaining steps: finish 3D mean gradients,
 	// propagate color gradients to SH (if desireD), propagate 3D covariance
 	// matrix gradients to scale and rotation.
-	preprocessCUDA<NUM_CHANNELS> << < (P + 255) / 256, 256 >> > (
+	// Specialize the ordinary path so it has no block reduction.
+	auto preprocess = dL_dpose ? preprocessCUDA<true> : preprocessCUDA<false>;
+	preprocess<<<(P + 255) / 256, 256>>>(
 		P, D, M,
 		(float3*)means3D,
 		radii,
@@ -629,7 +801,7 @@ void BACKWARD::preprocess(
 		dL_dcov3D,
 		dL_dsh,
 		dL_dscale,
-		dL_drot);
+		dL_drot, world_means, depth_row, colors_precomp, dL_dpose);
 }
 
 void BACKWARD::render(
