@@ -216,12 +216,17 @@ def sample_pixel_mask(like, ratio):
     indices = torch.randperm(pixel_count, device=like.device)[:sample_count]
     mask = torch.zeros(pixel_count, dtype=torch.bool, device=like.device)
     mask[indices] = True
-    return mask.view_as(like), sample_count
+    # Flat ids (y * W + x) grouped by 16x16 tile, so warps in a block read the same tile list.
+    width = like.shape[-1]
+    tiles_x = (width + 15) // 16
+    tile = (indices // width // 16) * tiles_x + (indices % width) // 16
+    pixel_ids = indices[torch.argsort(tile)].int()
+    return mask.view_as(like), sample_count, pixel_ids
 
 def get_loss(params, curr_data, variables, iter_time_idx, loss_weights, use_sil_for_loss,
              sil_thres, use_l1, ignore_outlier_depth_loss, tracking=False, 
              mapping=False, do_ba=False, plot_dir=None, visualize_tracking_loss=False, tracking_iteration=None,
-             pixel_mask=None):
+             pixel_mask=None, pixel_ids=None):
     with torch.cuda.nvtx.range("prep"):
         # Initialize Loss Dictionary
         losses = {}
@@ -258,9 +263,13 @@ def get_loss(params, curr_data, variables, iter_time_idx, loss_weights, use_sil_
     if pixel_mask is not None:
         render_mask = pixel_mask.squeeze(0)
         rendervar['pixel_mask'] = render_mask
+        if pixel_ids is not None:
+            rendervar['pixel_ids'] = pixel_ids
         # Outlier rejection computes its depth-error median over the full image.
         if not ignore_outlier_depth_loss:
             depth_sil_rendervar['pixel_mask'] = render_mask
+            if pixel_ids is not None:
+                depth_sil_rendervar['pixel_ids'] = pixel_ids
     torch.cuda.nvtx.range_push("render_rgb")
     im, radius, _, = Renderer(raster_settings=curr_data['cam'])(**rendervar)
     torch.cuda.nvtx.range_pop()
@@ -495,6 +504,10 @@ def rgbd_slam(config: dict):
     map_sample_ratio = config['mapping'].get('pixel_sample_ratio', 1.0)
     if not 0 < map_sample_ratio <= 1:
         raise ValueError("mapping.pixel_sample_ratio must be in (0, 1]")
+    use_pixel_kernels = config.get('use_pixel_kernels', False)
+    if use_pixel_kernels and pixel_sample_ratio == 1 and map_sample_ratio == 1:
+        print("WARNING: use_pixel_kernels=True but both sample ratios are 1.0; the tile kernel will run.")
+    print(f"Rasterizer path: {'pixel (warp-per-pixel)' if use_pixel_kernels else 'tile'} forward")
     if "gaussian_distribution" not in config:
         config['gaussian_distribution'] = "isotropic"
     print(f"{config}")
@@ -742,10 +755,11 @@ def rgbd_slam(config: dict):
             do_continue_slam = False
             num_iters_tracking = config['tracking']['num_iters']
             tracking_pixel_mask = None
+            tracking_pixel_ids = None
             tracking_loss_weights = config['tracking']['loss_weights']
             if pixel_sample_ratio < 1:
                 # Use the same sample for each pose candidate in this frame.
-                tracking_pixel_mask, sample_count = sample_pixel_mask(tracking_curr_data['depth'], pixel_sample_ratio)
+                tracking_pixel_mask, sample_count, tracking_pixel_ids = sample_pixel_mask(tracking_curr_data['depth'], pixel_sample_ratio)
                 # Estimate the full-image loss sum to preserve the stopping threshold's scale.
                 loss_scale = tracking_pixel_mask.numel() / sample_count
                 tracking_loss_weights = {key: weight * loss_scale for key, weight in tracking_loss_weights.items()}
@@ -758,7 +772,8 @@ def rgbd_slam(config: dict):
                                                     config['tracking']['use_sil_for_loss'], config['tracking']['sil_thres'],
                                                     config['tracking']['use_l1'], config['tracking']['ignore_outlier_depth_loss'], tracking=True,
                                                     plot_dir=eval_dir, visualize_tracking_loss=config['tracking']['visualize_tracking_loss'],
-                                                    tracking_iteration=iter, pixel_mask=tracking_pixel_mask)
+                                                    tracking_iteration=iter, pixel_mask=tracking_pixel_mask,
+                                                    pixel_ids=tracking_pixel_ids if use_pixel_kernels else None)
                     if config['use_wandb']:
                         # Report Loss
                         wandb_tracking_step = report_loss(losses, wandb_run, wandb_tracking_step, tracking=True)
@@ -923,13 +938,15 @@ def rgbd_slam(config: dict):
                         iter_data = {'cam': cam, 'im': iter_color, 'depth': iter_depth, 'id': iter_time_idx, 
                                     'intrinsics': intrinsics, 'w2c': first_frame_w2c, 'iter_gt_w2c_list': iter_gt_w2c}
                         mapping_pixel_mask = None
+                        mapping_pixel_ids = None
                         if map_sample_ratio < 1:
-                            mapping_pixel_mask, _ = sample_pixel_mask(iter_depth, map_sample_ratio)
+                            mapping_pixel_mask, _, mapping_pixel_ids = sample_pixel_mask(iter_depth, map_sample_ratio)
                     # Loss for current frame
                     loss, variables, losses = get_loss(params, iter_data, variables, iter_time_idx, config['mapping']['loss_weights'],
                                                     config['mapping']['use_sil_for_loss'], config['mapping']['sil_thres'],
                                                     config['mapping']['use_l1'], config['mapping']['ignore_outlier_depth_loss'], mapping=True,
-                                                    pixel_mask=mapping_pixel_mask)
+                                                    pixel_mask=mapping_pixel_mask,
+                                                    pixel_ids=mapping_pixel_ids if use_pixel_kernels else None)
                     if config['use_wandb']:
                         # Report Loss
                         wandb_mapping_step = report_loss(losses, wandb_run, wandb_mapping_step, mapping=True)

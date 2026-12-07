@@ -22,6 +22,7 @@ config = dict(
     workdir=f"./experiments/{group_name}",
     run_name=run_name,
     seed=seed,
+    use_pixel_kernels=False, # Render sampled pixels with the warp-per-pixel kernel (needs pixel_sample_ratio < 1)
     primary_device=primary_device,
     map_every=map_every, # Mapping every nth frame
     keyframe_every=keyframe_every, # Keyframe every nth frame
