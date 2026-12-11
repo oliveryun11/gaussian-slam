@@ -141,6 +141,39 @@ On the app, keep clicking send for successive frames. Once the capturing of fram
   </a>
 </p>
 
+### Online with sampled pixel kernels
+
+Build the vendored CUDA extension from this checkout before running the demo:
+
+```bash
+python -m pip install --no-build-isolation ./rasterizer/baseline
+python scripts/iphone_pixel_demo.py --frames 10
+```
+
+The demo uses warp-per-pixel forward and backward rendering with 10% tracking coverage, fused isotropic tracking pose gradients, and 25% mapping coverage. Send RGB-D frames one at a time in NeRFCapture on a LiDAR-equipped device on the same LAN. The map updates as frames arrive, and the interactive viewer opens after the last frame. Each capture gets a new output directory. Use `--no-viewer` on a headless receiver, then open the saved map with `python viz_scripts/final_recon.py <capture-directory>/SplaTAM_iPhone/config.py`.
+
+If Cyclone DDS reports that it cannot allocate its 10 MB receive buffer, raise the Linux socket buffer limits for the session with `sudo sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216`. On hosts with multiple network interfaces, pass `--interface <name>` to select the interface that reaches the phone.
+
+### Online over USB with Record3D
+
+Connect the LiDAR iPhone by USB, trust the Windows laptop, and enable USB Streaming in Record3D. With WSL mirrored networking, start the receiver and Windows relay together from the repository root in your CUDA environment:
+
+```bash
+python scripts/iphone_pixel_demo.py --record3d --frames 50 --capture-fps 10
+```
+
+The script finds `python.exe` on your WSL PATH. Use `--windows-python /mnt/c/path/to/python.exe` to select another installation. Before the first run, install the relay dependencies into a separate Windows temp directory:
+
+```bash
+win_python=/mnt/c/Python313/python.exe
+relay_packages=$(powershell.exe -NoProfile -Command 'Join-Path $env:TEMP "gaussian-slam-record3d"' | tr -d '\r')
+"$win_python" -m pip install --target "$relay_packages" record3d==1.4.1 numpy
+```
+
+Once the relay prints that USB is connected, start recording with the rear LiDAR camera. The relay captures at up to the requested rate while SLAM processes frames in order. Frames waiting for SLAM are buffered on local disk. With 50 frames at 10 FPS, capture takes about five seconds if the phone supplies frames fast enough. Keep recording until `USB capture complete`, then let SLAM finish the queue. The default USB capture is 30 frames at 10 FPS.
+
+The live RGB preview updates from the tracked camera after each processed frame. Its captured and processed counters show whether SLAM is catching up with the USB stream. The interactive 3D viewer opens after the final frame. Use `--no-live-preview` to skip the preview render or `--no-viewer` for a headless run.
+
 ### Offline
 
 You can also first capture the dataset and then run SplaTAM offline on the dataset with the following command:

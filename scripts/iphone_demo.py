@@ -32,7 +32,7 @@ from utils.keyframe_selection import keyframe_selection_overlap
 from utils.recon_helpers import setup_camera
 from utils.slam_external import build_rotation, prune_gaussians, densify
 from utils.slam_helpers import matrix_to_quaternion
-from scripts.splatam import get_loss, initialize_optimizer, initialize_params, initialize_camera_pose, get_pointcloud, add_new_gaussians
+from scripts.splatam import get_loss, initialize_optimizer, initialize_params, initialize_camera_pose, get_pointcloud, add_new_gaussians, sample_pixel_mask
 
 from diff_gaussian_rasterization import GaussianRasterizer as Renderer
 
@@ -93,7 +93,30 @@ dds_config = """<?xml version="1.0" encoding="UTF-8" ?> \
 # ==================================================================================================
 
 
-def dataset_capture_loop(reader: DataReader, save_path: Path, overwrite: bool, n_frames: int, depth_scale: float, config: dict):
+def rasterizer_sample(depth, coverage, rasterizer):
+    if coverage < 1.0:
+        mask, indices = sample_pixel_mask(depth, coverage)
+        ids = indices.to(torch.int32) if rasterizer == "pixel" else None
+        return mask, ids, indices.numel()
+    ids = None
+    if rasterizer == "pixel":
+        ids = torch.arange(depth.numel(), device=depth.device, dtype=torch.int32)
+    return None, ids, depth.numel()
+
+
+def dataset_capture_loop(reader: DataReader, save_path: Path, overwrite: bool, n_frames: int,
+                         depth_scale: float, config: dict, on_processed_frame=None):
+    tracking = config["tracking"]
+    mapping = config["mapping"]
+    for phase in (tracking, mapping):
+        if phase.get("rasterizer", "tile") not in ("tile", "pixel"):
+            raise ValueError("rasterizer must be 'tile' or 'pixel'")
+        if not 0 < phase.get("pixel_sample_ratio", 1.0) <= 1:
+            raise ValueError("pixel_sample_ratio must be in (0, 1]")
+    fuse_pose = tracking.get("fuse_pose", False)
+    if fuse_pose and (tracking.get("rasterizer") != "pixel" or config["gaussian_distribution"] != "isotropic"):
+        raise ValueError("Pose fusion requires pixel tracking and isotropic Gaussians")
+
     rgb_path = save_path.joinpath("rgb")
     if rgb_path.exists():
         if overwrite:
@@ -147,12 +170,23 @@ def dataset_capture_loop(reader: DataReader, save_path: Path, overwrite: bool, n
     ).float()
 
     # Start DDS Loop
+    next_discovery_check = time.monotonic() + 5
+    last_match_count = None
     while True:
         sample = reader.read_next() # Get frame from NeRFCapture
         if sample:
+            if not sample.has_depth:
+                print("No depth received. Enable depth in NeRFCapture on a LiDAR device.")
+                continue
             print(f"{total_frames + 1}/{n_frames} frames received")
 
             if total_frames == 0:
+                if config.get("capture_native_aspect"):
+                    data = config["data"]
+                    for prefix, factor in (("desired", data["downscale_factor"]),
+                                           ("densification", data["densify_downscale_factor"])):
+                        data[f"{prefix}_image_width"] = max(1, round(sample.width / factor))
+                        data[f"{prefix}_image_height"] = max(1, round(sample.height / factor))
                 save_path.mkdir(parents=True, exist_ok=True)
                 images_dir.mkdir(exist_ok=True)
                 manifest["w"] = sample.width
@@ -162,31 +196,19 @@ def dataset_capture_loop(reader: DataReader, save_path: Path, overwrite: bool, n
                 manifest["fl_x"] = sample.fl_x
                 manifest["fl_y"] = sample.fl_y
                 manifest["integer_depth_scale"] = float(depth_scale)/65535.0
-                if sample.has_depth:
-                    depth_dir = save_path.joinpath("depth")
-                    depth_dir.mkdir(exist_ok=True)
+                depth_dir = save_path.joinpath("depth")
+                depth_dir.mkdir(exist_ok=True)
 
             # RGB
             image = np.asarray(sample.image, dtype=np.uint8).reshape((sample.height, sample.width, 3))
             cv2.imwrite(str(images_dir.joinpath(f"{total_frames}.png")), cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
 
-            # Depth if avaiable
-            save_depth = None
-            if sample.has_depth:
-                # Save Depth Image
-                save_depth = np.asarray(sample.depth_image, dtype=np.uint8).view(
-                    dtype=np.float32).reshape((sample.depth_height, sample.depth_width))
-                save_depth = (save_depth*65535/float(depth_scale)).astype(np.uint16)
-                save_depth = cv2.resize(save_depth, dsize=(
-                    sample.width, sample.height), interpolation=cv2.INTER_NEAREST)
-                cv2.imwrite(str(depth_dir.joinpath(f"{total_frames}.png")), save_depth)
-                # Load Depth Image for SplaTAM
-                curr_depth = np.asarray(sample.depth_image, dtype=np.uint8).view(
-                    dtype=np.float32).reshape((sample.depth_height, sample.depth_width))
-            else:
-                print("No Depth Image Received. Please make sure that the NeRFCapture App \
-                      mentions Depth Supported on the top right corner. Skipping Frame...")
-                continue
+            curr_depth = np.asarray(sample.depth_image, dtype=np.uint8).view(
+                dtype=np.float32).reshape((sample.depth_height, sample.depth_width))
+            save_depth = (curr_depth * 65535 / float(depth_scale)).astype(np.uint16)
+            save_depth = cv2.resize(save_depth, (sample.width, sample.height),
+                                    interpolation=cv2.INTER_NEAREST)
+            cv2.imwrite(str(depth_dir.joinpath(f"{total_frames}.png")), save_depth)
 
             # ARKit Poses for saving dataset
             X_WV = np.asarray(sample.transform_matrix,
@@ -199,10 +221,11 @@ def dataset_capture_loop(reader: DataReader, save_path: Path, overwrite: bool, n
                 "cx": sample.cx,
                 "cy": sample.cy,
                 "w": sample.width,
-                "h": sample.height
+                "h": sample.height,
+                "depth_path": f"depth/{total_frames}.png",
             }
-            if save_depth is not None:
-                frame["depth_path"] = f"depth/{total_frames}.png"
+            if hasattr(sample, "capture_time"):
+                frame["timestamp"] = sample.capture_time
             manifest["frames"].append(frame)
 
             # Convert ARKit Pose to GradSLAM format
@@ -226,8 +249,8 @@ def dataset_capture_loop(reader: DataReader, save_path: Path, overwrite: bool, n
             depth = depth.permute(2, 0, 1)
             if time_idx == 0:
                 intrinsics = torch.tensor([[sample.fl_x, 0, sample.cx], [0, sample.fl_y, sample.cy], [0, 0, 1]]).cuda().float()
-                intrinsics = intrinsics / config['data']['downscale_factor']
-                intrinsics[2, 2] = 1.0
+                intrinsics[0] *= color.shape[2] / sample.width
+                intrinsics[1] *= color.shape[1] / sample.height
                 first_frame_w2c = torch.eye(4).cuda().float()
                 cam = setup_camera(color.shape[2], color.shape[1], intrinsics.cpu().numpy(), first_frame_w2c.cpu().numpy())
             
@@ -243,8 +266,8 @@ def dataset_capture_loop(reader: DataReader, save_path: Path, overwrite: bool, n
             densify_depth = densify_depth.permute(2, 0, 1)
             if time_idx == 0:
                 densify_intrinsics = torch.tensor([[sample.fl_x, 0, sample.cx], [0, sample.fl_y, sample.cy], [0, 0, 1]]).cuda().float()
-                densify_intrinsics = densify_intrinsics / config['data']['densify_downscale_factor']
-                densify_intrinsics[2, 2] = 1.0
+                densify_intrinsics[0] *= densify_color.shape[2] / sample.width
+                densify_intrinsics[1] *= densify_color.shape[1] / sample.height
                 densify_cam = setup_camera(densify_color.shape[2], densify_color.shape[1], densify_intrinsics.cpu().numpy(), first_frame_w2c.cpu().numpy())
             
             # Initialize Params for first time step
@@ -285,15 +308,25 @@ def dataset_capture_loop(reader: DataReader, save_path: Path, overwrite: bool, n
                 iter = 0
                 do_continue_slam = False
                 num_iters_tracking = config['tracking']['num_iters']
+                tracking_mask, tracking_ids, count = rasterizer_sample(
+                    depth, tracking.get("pixel_sample_ratio", 1.0), tracking.get("rasterizer", "tile")
+                )
+                tracking_weights = tracking["loss_weights"]
+                if tracking_mask is not None:
+                    scale = depth.numel() / count
+                    tracking_weights = {key: scale * weight for key, weight in tracking_weights.items()}
                 progress_bar = tqdm(range(num_iters_tracking), desc=f"Tracking Time Step: {time_idx}")
                 while True:
                     iter_start_time = time.time()
                     # Loss for current frame
-                    loss, variables, losses = get_loss(params, tracking_curr_data, variables, iter_time_idx, config['tracking']['loss_weights'],
+                    loss, variables, losses = get_loss(params, tracking_curr_data, variables, iter_time_idx, tracking_weights,
                                                     config['tracking']['use_sil_for_loss'], config['tracking']['sil_thres'],
                                                     config['tracking']['use_l1'], config['tracking']['ignore_outlier_depth_loss'], tracking=True, 
+                                                    plot_dir=str(save_path),
                                                     visualize_tracking_loss=config['tracking']['visualize_tracking_loss'],
-                                                    tracking_iteration=iter)
+                                                    tracking_iteration=iter,
+                                                    pixel_mask=tracking_mask, pixel_ids=tracking_ids,
+                                                    fuse_pose=fuse_pose)
                     # Backprop
                     loss.backward()
                     # Optimizer Update
@@ -417,10 +450,14 @@ def dataset_capture_loop(reader: DataReader, save_path: Path, overwrite: bool, n
                     iter_gt_w2c = gt_w2c_all_frames[:iter_time_idx+1]
                     iter_data = {'cam': cam, 'im': iter_color, 'depth': iter_depth, 'id': iter_time_idx, 
                                 'intrinsics': intrinsics, 'w2c': first_frame_w2c, 'iter_gt_w2c_list': iter_gt_w2c}
+                    mapping_mask, mapping_ids, _ = rasterizer_sample(
+                        iter_depth, mapping.get("pixel_sample_ratio", 1.0), mapping.get("rasterizer", "tile")
+                    )
                     # Loss for current frame
                     loss, variables, losses = get_loss(params, iter_data, variables, iter_time_idx, config['mapping']['loss_weights'],
                                                     config['mapping']['use_sil_for_loss'], config['mapping']['sil_thres'],
-                                                    config['mapping']['use_l1'], config['mapping']['ignore_outlier_depth_loss'], mapping=True)
+                                                    config['mapping']['use_l1'], config['mapping']['ignore_outlier_depth_loss'], mapping=True,
+                                                    pixel_mask=mapping_mask, pixel_ids=mapping_ids)
                     # Backprop
                     loss.backward()
                     with torch.no_grad():
@@ -486,6 +523,9 @@ def dataset_capture_loop(reader: DataReader, save_path: Path, overwrite: bool, n
                 save_params_ckpt(params, ckpt_output_dir, time_idx)
                 np.save(os.path.join(ckpt_output_dir, f"keyframe_time_indices{time_idx}.npy"), np.array(keyframe_time_indices))
 
+            if on_processed_frame is not None:
+                on_processed_frame(params, curr_data, time_idx)
+
             torch.cuda.empty_cache()
 
             # Save ARKit Poses at end
@@ -498,6 +538,17 @@ def dataset_capture_loop(reader: DataReader, save_path: Path, overwrite: bool, n
             # Update frame count
             total_frames += 1
             time_idx = total_frames
+            if not hasattr(sample, "capture_time"):
+                print("Ready for the next frame.")
+        else:
+            now = time.monotonic()
+            if now >= next_discovery_check:
+                match_count = len(reader.get_matched_publications())
+                if match_count != last_match_count:
+                    print(f"DDS Frames publishers matched: {match_count}")
+                    last_match_count = match_count
+                next_discovery_check = now + 5
+            time.sleep(0.01)
     
     # Compute Average Runtimes
     if tracking_iter_time_count == 0:
@@ -533,35 +584,24 @@ def dataset_capture_loop(reader: DataReader, save_path: Path, overwrite: bool, n
     print("Saved SplaTAM Splat to: ", output_dir)
 
 
-if __name__ == "__main__":
-    args = parse_args()
-
-    # Load SplaTAM config
-    experiment = SourceFileLoader(
-        os.path.basename(args.config), args.config
-    ).load_module()
-
-    # Set Seed
-    seed_everything(seed=experiment.config['seed'])
-
-    # Setup DDS
-    domain = Domain(domain_id=0, config=dds_config)
-    participant = DomainParticipant()
-    qos = Qos(Policy.Reliability.Reliable(
-        max_blocking_time=duration(seconds=1)))
+def run_capture(config, domain_config=dds_config):
+    seed_everything(seed=config["seed"])
+    domain = Domain(domain_id=0, config=domain_config)
+    participant = DomainParticipant(0)
+    qos = Qos(Policy.Reliability.Reliable(max_blocking_time=duration(seconds=1)))
     topic = Topic(participant, "Frames", SplatCaptureFrame, qos=qos)
     reader = DataReader(participant, topic)
+    config.setdefault("gaussian_distribution", "isotropic")
+    dataset_capture_loop(reader, Path(config["workdir"]), config["overwrite"],
+                         config["num_frames"], config["depth_scale"], config)
 
-    # Create Results Directory and Copy Config
-    results_dir = os.path.join(
-        experiment.config["workdir"], experiment.config["run_name"]
-    )
-    if not experiment.config['load_checkpoint']:
-        os.makedirs(results_dir, exist_ok=True)
-        shutil.copy(args.config, os.path.join(results_dir, "config.py"))
 
+if __name__ == "__main__":
+    args = parse_args()
+    experiment = SourceFileLoader(os.path.basename(args.config), args.config).load_module()
     config = experiment.config
-    if "gaussian_distribution" not in config:
-        config['gaussian_distribution'] = "isotropic"
-    dataset_capture_loop(reader, Path(config['workdir']), config['overwrite'], 
-                         config['num_frames'], config['depth_scale'], config)
+    results_dir = Path(config["workdir"]) / config["run_name"]
+    if not config["load_checkpoint"]:
+        results_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy(args.config, results_dir / "config.py")
+    run_capture(config)
