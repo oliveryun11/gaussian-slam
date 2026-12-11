@@ -27,6 +27,7 @@ from diff_gaussian_rasterization import GaussianRasterizer
 from utils.recon_helpers import setup_camera
 from utils.slam_helpers import transform_to_frame, transformed_params2rendervar
 from viz_scripts.final_recon import visualize
+from viz_scripts.live_web import LiveScene, serve_live_scene
 
 
 def demo_config(output, frames):
@@ -102,7 +103,8 @@ def preview_renderer(directory, process):
     return publish
 
 
-def capture_record3d(config, port, fps, windows_python=None, manual_relay=False, live_preview=False):
+def capture_record3d(config, port, fps, windows_python=None, manual_relay=False, live_preview=False,
+                     web_scene=None):
     config["capture_native_aspect"] = True
     seed_everything(seed=config["seed"])
     with socket.create_server(("127.0.0.1", port)) as listener:
@@ -128,7 +130,8 @@ def capture_record3d(config, port, fps, windows_python=None, manual_relay=False,
                 preview = None
                 reader = None
                 try:
-                    processed, captured = None, None
+                    processed = web_scene.publish if web_scene is not None else None
+                    captured = web_scene.update_capture if web_scene is not None else None
                     if live_preview:
                         directory = Path(spool)
                         viewer = Path(__file__).with_name("iphone_live_preview.py")
@@ -175,6 +178,8 @@ def main():
     parser.add_argument("--manual-relay", action="store_true", help="Wait for a separately started Record3D relay")
     parser.add_argument("--no-live-preview", action="store_true", help="Skip the live RGB reconstruction window")
     parser.add_argument("--no-viewer", action="store_true", help="Save the capture without opening either viewer")
+    parser.add_argument("--web-viewer", action="store_true", help="Use a navigable local browser map")
+    parser.add_argument("--web-port", type=int, default=8769, help="Loopback HTTP port for the browser map")
     args = parser.parse_args()
     if args.frames is None:
         args.frames = 30 if args.record3d else 10
@@ -182,6 +187,8 @@ def main():
         parser.error("--capture-fps must be in (0, 60]")
     if args.frames < 2 or args.frames > 0xffffffff:
         parser.error("--frames must fit in a uint32 and be at least 2")
+    if args.web_viewer and (not args.record3d or args.no_viewer):
+        parser.error("--web-viewer requires --record3d and cannot be combined with --no-viewer")
 
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     output = args.output or Path("experiments/iPhone_Captures") / f"pixel_demo_{stamp}"
@@ -190,6 +197,23 @@ def main():
     output = output.resolve()
     config = demo_config(output, args.frames)
     print("Pixel demo: 10% tracking + fused pose, 25% mapping")
+    if args.web_viewer:
+        scene = LiveScene(args.frames)
+        try:
+            with serve_live_scene(scene, args.web_port) as url:
+                print(f"Browser viewer: {url}", flush=True)
+                capture_record3d(config, args.port, args.capture_fps, args.windows_python,
+                                 args.manual_relay, web_scene=scene)
+                save_viewer_config(output, config)
+                scene.complete()
+                print("Reconstruction saved. Press Ctrl+C to close the browser viewer.", flush=True)
+                while True:
+                    time.sleep(1)
+        except KeyboardInterrupt:
+            pass
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            parser.exit(1, f"Browser demo failed: {error}\n")
+        return
     try:
         if args.record3d:
             capture_record3d(config, args.port, args.capture_fps, args.windows_python, args.manual_relay,
@@ -203,10 +227,15 @@ def main():
                     "see the iPhone pixel demo instructions in README.md.\n")
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"Capture failed: {error}\n")
-    result_dir = output / config["run_name"]
-    (result_dir / "config.py").write_text("config = " + pformat(config) + "\n")
+    result_dir = save_viewer_config(output, config)
     if not args.no_viewer:
         visualize(str(result_dir / "params.npz"), config["viz"])
+
+
+def save_viewer_config(output, config):
+    result_dir = output / config["run_name"]
+    (result_dir / "config.py").write_text("config = " + pformat(config) + "\n")
+    return result_dir
 
 
 if __name__ == "__main__":

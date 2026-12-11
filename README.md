@@ -174,6 +174,14 @@ Once the relay prints that USB is connected, start recording with the rear LiDAR
 
 The live RGB preview updates from the tracked camera after each processed frame. Its captured and processed counters show whether SLAM is catching up with the USB stream. The interactive 3D viewer opens after the final frame. Use `--no-live-preview` to skip the preview render or `--no-viewer` for a headless run.
 
+For a live 3D browser view, run:
+
+```bash
+python scripts/iphone_pixel_demo.py --record3d --frames 50 --capture-fps 10 --web-viewer
+```
+
+Open `http://127.0.0.1:8769/` on the laptop. Drag to orbit, Shift-drag to pan, and scroll to zoom. The browser displays colored Gaussian centers and keeps your viewpoint as new frames update the map. The preview caps the displayed point count to keep updates small. After SLAM saves the final reconstruction, the browser stays available until Ctrl+C.
+
 ### Offline
 
 You can also first capture the dataset and then run SplaTAM offline on the dataset with the following command:
